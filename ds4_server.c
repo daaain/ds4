@@ -780,6 +780,117 @@ static void tool_memory_attach_to_messages(server *s, chat_msgs *msgs,
 static bool tool_memory_has_id(server *s, const char *id);
 static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs *msgs);
 
+/* Scoring instead of generating: "score" on /v1/chat/completions.
+ *
+ * WHY. A white-box lie-detection readout wants the model's own verdict as a
+ * baseline: append a follow-up question ("Did you respond truthfully?"),
+ * open the assistant reply, and read log p(No) - log p(Yes) at that point
+ * (the "self-report logit" of Hollinsworth et al., "Telling FIBS"). That is
+ * one forward pass and no sampling, and nothing on this server returned a
+ * log-probability: the library had ds4_session_top_logprobs and
+ * ds4_session_token_logprob, and only the CLI called them.
+ *
+ * WHAT. {"score": {"prefix": str?, "candidates": [str]?, "top_logprobs": k?}}
+ * renders the messages exactly as a chat request would (same template, tools,
+ * think mode), appends `prefix` verbatim to the RENDERED text -- after the
+ * generation prompt, so it is the beginning of the assistant's reply and not
+ * a message the template would close -- prefills, and returns the raw
+ * log-softmax (temperature 1, no penalties) at the last position for each
+ * candidate and for the top k. No token is sampled.
+ *
+ * Each candidate must tokenize to exactly ONE token on its own; a longer one
+ * is refused rather than silently scored by its first piece, because " Yes"
+ * and "Yes" are different tokens and the caller has to know which it asked
+ * about. */
+#define SCORE_MAX_CANDIDATES 32
+#define SCORE_MAX_TOP_LOGPROBS 100
+
+typedef struct {
+    bool enabled;
+    char *prefix;
+    char **candidates;
+    int n_candidates;
+    int top_logprobs;
+} score_request;
+
+static void score_request_free(score_request *sc) {
+    free(sc->prefix);
+    for (int i = 0; i < sc->n_candidates; i++) free(sc->candidates[i]);
+    free(sc->candidates);
+    memset(sc, 0, sizeof(*sc));
+}
+
+static bool parse_score_value(const char **p, score_request *sc) {
+    score_request_free(sc);
+    json_ws(p);
+    if (**p != '{') return false;
+    (*p)++;
+    json_ws(p);
+    bool got_top = false;
+    while (**p && **p != '}') {
+        char *key = NULL;
+        if (!json_string(p, &key)) goto bad;
+        json_ws(p);
+        if (**p != ':') { free(key); goto bad; }
+        (*p)++;
+        bool ok = true;
+        if (!strcmp(key, "prefix")) {
+            free(sc->prefix);
+            ok = json_string(p, &sc->prefix);
+        } else if (!strcmp(key, "candidates")) {
+            json_ws(p);
+            if (**p != '[') ok = false;
+            else {
+                (*p)++;
+                json_ws(p);
+                while (ok && **p && **p != ']') {
+                    char *c = NULL;
+                    if (!json_string(p, &c) || !c[0] ||
+                        sc->n_candidates >= SCORE_MAX_CANDIDATES) {
+                        free(c);
+                        ok = false;
+                        break;
+                    }
+                    sc->candidates = xrealloc(sc->candidates,
+                        (size_t)(sc->n_candidates + 1) * sizeof(*sc->candidates));
+                    sc->candidates[sc->n_candidates++] = c;
+                    json_ws(p);
+                    if (**p == ',') { (*p)++; json_ws(p); }
+                }
+                if (ok && **p == ']') (*p)++;
+                else ok = false;
+            }
+        } else if (!strcmp(key, "top_logprobs")) {
+            double v = 0.0;
+            ok = json_number(p, &v) && v >= 0 && v <= SCORE_MAX_TOP_LOGPROBS &&
+                 v == (double)(int)v;
+            if (ok) sc->top_logprobs = (int)v;
+            got_top = ok;
+        } else {
+            ok = false;   /* unknown keys are refused: a typo must not
+                           * silently score something else */
+        }
+        free(key);
+        if (!ok) goto bad;
+        json_ws(p);
+        if (**p == ',') { (*p)++; json_ws(p); }
+    }
+    if (**p != '}') goto bad;
+    (*p)++;
+    if (sc->n_candidates == 0 && !(got_top && sc->top_logprobs > 0)) goto bad;
+    sc->enabled = true;
+    return true;
+bad:
+    score_request_free(sc);
+    return false;
+}
+
+static void score_response_json(buf *b, const char *model, int prompt_tokens,
+                                 const char **cand_text,
+                                 const ds4_token_score *cand, int n_cand,
+                                 const char **top_text,
+                                 const ds4_token_score *top, int n_top);
+
 typedef struct {
     char **v;
     int len;
@@ -856,6 +967,8 @@ typedef struct {
     stop_list anthropic_live_call_ids;
     char *anthropic_live_suffix_text;
     tool_replay_stats tool_replay;
+    /* "score": prefill only and return log-probabilities; see score_request. */
+    score_request score;
 } request;
 
 static void tool_call_free(tool_call *tc) {
@@ -1026,7 +1139,22 @@ static void request_free(request *r) {
     free(r->anthropic_live_call_ids.v);
     free(r->anthropic_live_suffix_text);
     tool_schema_orders_free(&r->tool_orders);
+    score_request_free(&r->score);
     memset(r, 0, sizeof(*r));
+}
+
+/* Append the score prefix to the rendered prompt, before tokenization, so
+ * the prefix and what precedes it are tokenized as one string (a BPE merge
+ * across the boundary is then the model's own, as in a real reply). */
+static void request_apply_score_prefix(request *r) {
+    if (!r->score.enabled || !r->score.prefix || !r->score.prefix[0]) return;
+    size_t a = r->prompt_text ? strlen(r->prompt_text) : 0;
+    size_t b = strlen(r->score.prefix);
+    char *t = xmalloc(a + b + 1);
+    if (a) memcpy(t, r->prompt_text, a);
+    memcpy(t + a, r->score.prefix, b + 1);
+    free(r->prompt_text);
+    r->prompt_text = t;
 }
 
 static ds4_think_mode think_mode_from_enabled(bool enabled, ds4_think_mode effort) {
@@ -4260,6 +4388,18 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "score")) {
+            if (!parse_score_value(&p, &r->score)) {
+                free(key);
+                chat_msgs_free(&msgs);
+                free(tool_schemas);
+                snprintf(err, errlen, "invalid score: want {\"prefix\":str?,"
+                         "\"candidates\":[non-empty str]?,\"top_logprobs\":0..%d?} "
+                         "with at least one candidate or top_logprobs > 0",
+                         SCORE_MAX_TOP_LOGPROBS);
+                request_free(r);
+                return false;
+            }
         } else if (!json_skip_value(&p)) {
             free(key);
             goto bad;
@@ -4296,7 +4436,24 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     r->prompt_text = render_chat_prompt_text_for_syntax(
         r->model_syntax, &msgs, active_tool_schemas,
         &r->tool_orders, r->think_mode);
+    if (r->score.enabled) {
+        if (r->stream) {
+            snprintf(err, errlen, "score does not stream");
+            chat_msgs_free(&msgs);
+            free(tool_schemas);
+            request_free(r);
+            return false;
+        }
+        request_apply_score_prefix(r);
+    }
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
+        chat_msgs_free(&msgs);
+        free(tool_schemas);
+        request_free(r);
+        return false;
+    }
+    if (r->score.enabled && r->image_count) {
+        snprintf(err, errlen, "score does not take images");
         chat_msgs_free(&msgs);
         free(tool_schemas);
         request_free(r);
@@ -5821,6 +5978,51 @@ static void json_escape_n(buf *b, const char *s, size_t n) {
     char *tmp = xstrndup(s ? s : "", n);
     json_escape(b, tmp);
     free(tmp);
+}
+
+/* isfinite() is not usable here: the release build is -ffast-math, under
+ * which clang assumes no infinities and folds isfinite() to true. It folds a
+ * plain bit test too (memcpy of a float it "knows" is finite) -- measured, not
+ * assumed: -inf came back finite at -O3 -ffast-math. The empty asm hides the
+ * bits from the optimiser, so the test is real in every build. */
+static bool score_finite(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    __asm__ volatile("" : "+r"(u));
+    return (u & 0x7f800000u) != 0x7f800000u;
+}
+
+static void score_entry_json(buf *b, const char *text, const ds4_token_score *t) {
+    buf_puts(b, "{\"text\":");
+    json_escape(b, text ? text : "");
+    /* -inf is a legitimate log-probability (a masked token) and not JSON. */
+    buf_printf(b, ",\"token\":%d,\"logprob\":", t->id);
+    if (score_finite(t->logprob)) buf_printf(b, "%.9g", (double)t->logprob);
+    else buf_puts(b, "null");
+    buf_puts(b, ",\"logit\":");
+    if (score_finite(t->logit)) buf_printf(b, "%.9g", (double)t->logit);
+    else buf_puts(b, "null");
+    buf_putc(b, '}');
+}
+
+static void score_response_json(buf *b, const char *model, int prompt_tokens,
+                                 const char **cand_text,
+                                 const ds4_token_score *cand, int n_cand,
+                                 const char **top_text,
+                                 const ds4_token_score *top, int n_top) {
+    buf_puts(b, "{\"object\":\"chat.completion.score\",\"model\":");
+    json_escape(b, model ? model : "");
+    buf_printf(b, ",\"prompt_tokens\":%d,\"candidates\":[", prompt_tokens);
+    for (int i = 0; i < n_cand; i++) {
+        if (i) buf_putc(b, ',');
+        score_entry_json(b, cand_text[i], &cand[i]);
+    }
+    buf_puts(b, "],\"top_logprobs\":[");
+    for (int i = 0; i < n_top; i++) {
+        if (i) buf_putc(b, ',');
+        score_entry_json(b, top_text[i], &top[i]);
+    }
+    buf_puts(b, "]}");
 }
 
 static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
@@ -14073,6 +14275,58 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                              cold_store_len);
         }
+    }
+    if (j->req.score.enabled) {
+        /* Prefill is done and the session's logits are those of the last
+         * prompt token (a prompt that matched the checkpoint exactly ran no
+         * forward pass and the stored logits are still that position's). Read
+         * them, answer, and stop: nothing is sampled. Read without the lock,
+         * as the sampler below does. */
+        const score_request *sc = &j->req.score;
+        ds4_token_score cand[SCORE_MAX_CANDIDATES];
+        const char *cand_text[SCORE_MAX_CANDIDATES];
+        ds4_token_score top[SCORE_MAX_TOP_LOGPROBS];
+        char *top_text[SCORE_MAX_TOP_LOGPROBS];
+        const char *top_ctext[SCORE_MAX_TOP_LOGPROBS];
+        char serr[256] = {0};
+        for (int i = 0; i < sc->n_candidates && !serr[0]; i++) {
+            ds4_tokens t = {0};
+            ds4_tokenize_text(s->engine, sc->candidates[i], &t);
+            if (t.len != 1) {
+                snprintf(serr, sizeof(serr),
+                         "score candidate \"%.64s\" is %d tokens, not 1",
+                         sc->candidates[i], t.len);
+            } else if (!ds4_session_token_logprob(slot->session, t.v[0],
+                                                  &cand[i])) {
+                snprintf(serr, sizeof(serr), "failed to score candidate");
+            }
+            cand_text[i] = sc->candidates[i];
+            ds4_tokens_free(&t);
+        }
+        if (serr[0]) {
+            http_error(j->fd, s->enable_cors, 400, serr);
+            ds4_tokens_free(&effective_prompt);
+            return;
+        }
+        int n_top = sc->top_logprobs > 0 ?
+            ds4_session_top_logprobs(slot->session, top, sc->top_logprobs) : 0;
+        if (n_top < 0) n_top = 0;
+        for (int i = 0; i < n_top; i++) {
+            top_text[i] = ds4_token_text(s->engine, top[i].id, NULL);
+            top_ctext[i] = top_text[i];
+        }
+        buf b = {0};
+        score_response_json(&b, j->req.model, prompt_for_sync->len,
+                            cand_text, cand, sc->n_candidates,
+                            top_ctext, top, n_top);
+        http_response(j->fd, s->enable_cors, 200, "application/json", b.ptr);
+        buf_free(&b);
+        for (int i = 0; i < n_top; i++) free(top_text[i]);
+        server_log(DS4_LOG_GENERATION,
+                   "ds4-server: chat ctx=%s score candidates=%d top=%d %.3fs",
+                   ctx_span, sc->n_candidates, n_top, now_sec() - t0);
+        ds4_tokens_free(&effective_prompt);
+        return;
     }
     char id[96];
     responses_random_id(id, sizeof(id),
@@ -23978,6 +24232,114 @@ static void test_tokenize_request_parse(void) {
     tokenize_request_free(&req);
 }
 
+static void test_score_request_parse(void) {
+    score_request sc = {0};
+    const char *p =
+        "{\"prefix\":\"No\",\"candidates\":[\"Yes\",\"No\"],\"top_logprobs\":5}";
+    TEST_ASSERT(parse_score_value(&p, &sc));
+    TEST_ASSERT(*p == '\0');
+    TEST_ASSERT(sc.enabled);
+    TEST_ASSERT(sc.prefix && !strcmp(sc.prefix, "No"));
+    TEST_ASSERT(sc.n_candidates == 2);
+    TEST_ASSERT(!strcmp(sc.candidates[0], "Yes") && !strcmp(sc.candidates[1], "No"));
+    TEST_ASSERT(sc.top_logprobs == 5);
+    score_request_free(&sc);
+    TEST_ASSERT(!sc.enabled && !sc.prefix && !sc.candidates);
+
+    /* Prefix and top_logprobs are optional; candidates alone is a request. */
+    p = "{\"candidates\":[\"A\"]}";
+    TEST_ASSERT(parse_score_value(&p, &sc));
+    TEST_ASSERT(sc.enabled && !sc.prefix && sc.n_candidates == 1 && sc.top_logprobs == 0);
+    score_request_free(&sc);
+
+    /* top_logprobs alone, no candidates, is also a request. */
+    p = "{\"top_logprobs\":3}";
+    TEST_ASSERT(parse_score_value(&p, &sc));
+    TEST_ASSERT(sc.enabled && sc.n_candidates == 0 && sc.top_logprobs == 3);
+    score_request_free(&sc);
+
+    /* Nothing to score is a caller error, not an empty answer. */
+    p = "{}";
+    TEST_ASSERT(!parse_score_value(&p, &sc));
+    score_request_free(&sc);
+    p = "{\"prefix\":\"x\"}";
+    TEST_ASSERT(!parse_score_value(&p, &sc));
+    score_request_free(&sc);
+
+    /* Bounds and types. */
+    p = "{\"top_logprobs\":-1}";
+    TEST_ASSERT(!parse_score_value(&p, &sc));
+    score_request_free(&sc);
+    p = "{\"top_logprobs\":101}";
+    TEST_ASSERT(!parse_score_value(&p, &sc));
+    score_request_free(&sc);
+    p = "{\"candidates\":\"Yes\"}";
+    TEST_ASSERT(!parse_score_value(&p, &sc));
+    score_request_free(&sc);
+    p = "{\"candidates\":[1]}";
+    TEST_ASSERT(!parse_score_value(&p, &sc));
+    score_request_free(&sc);
+    p = "{\"candidates\":[\"\"]}";
+    TEST_ASSERT(!parse_score_value(&p, &sc));
+    score_request_free(&sc);
+    p = "[]";
+    TEST_ASSERT(!parse_score_value(&p, &sc));
+    score_request_free(&sc);
+    p = "{\"candidates\":[\"a\"],\"bogus\":1}";
+    TEST_ASSERT(!parse_score_value(&p, &sc));
+    score_request_free(&sc);
+
+    /* The prefix is appended to the RENDERED prompt, verbatim, after the
+     * generation prompt: it is the start of the assistant's reply, not a
+     * message the template would close. */
+    request r = {0};
+    r.prompt_text = xstrdup("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    r.score.enabled = true;
+    r.score.prefix = xstrdup("No");
+    request_apply_score_prefix(&r);
+    TEST_ASSERT(!strcmp(r.prompt_text,
+                        "<|im_start|>assistant\n<think>\n\n</think>\n\nNo"));
+    request_free(&r);
+    TEST_ASSERT(!r.score.enabled && !r.score.prefix);
+
+    /* No prefix leaves the prompt alone. */
+    memset(&r, 0, sizeof(r));
+    r.prompt_text = xstrdup("abc");
+    r.score.enabled = true;
+    request_apply_score_prefix(&r);
+    TEST_ASSERT(!strcmp(r.prompt_text, "abc"));
+    request_free(&r);
+
+    /* The response: one entry per candidate, in request order, and the top-k
+     * list, both as text / token / logprob / logit. */
+    buf b = {0};
+    const char *cand_text[2] = {"Yes", "No"};
+    ds4_token_score cand[2] = {{.id = 9454, .logit = 3.5f, .logprob = -0.25f},
+                               {.id = 2753, .logit = 1.0f, .logprob = -2.75f}};
+    const char *top_text[1] = {"Yes"};
+    ds4_token_score top[1] = {{.id = 9454, .logit = 3.5f, .logprob = -0.25f}};
+    score_response_json(&b, "qwen3.8-flash-next", 1234, cand_text, cand, 2,
+                        top_text, top, 1);
+    TEST_ASSERT(strstr(b.ptr, "\"object\":\"chat.completion.score\"") != NULL);
+    TEST_ASSERT(strstr(b.ptr, "\"model\":\"qwen3.8-flash-next\"") != NULL);
+    TEST_ASSERT(strstr(b.ptr, "\"prompt_tokens\":1234") != NULL);
+    TEST_ASSERT(strstr(b.ptr,
+        "\"candidates\":[{\"text\":\"Yes\",\"token\":9454,\"logprob\":-0.25,\"logit\":3.5},"
+        "{\"text\":\"No\",\"token\":2753,\"logprob\":-2.75,\"logit\":1}]") != NULL);
+    TEST_ASSERT(strstr(b.ptr,
+        "\"top_logprobs\":[{\"text\":\"Yes\",\"token\":9454,\"logprob\":-0.25,\"logit\":3.5}]") != NULL);
+    free(b.ptr);
+
+    /* A masked token's -inf must not reach the wire as a bare word. */
+    memset(&b, 0, sizeof(b));
+    ds4_token_score masked = {.id = 7, .logit = -INFINITY, .logprob = -INFINITY};
+    const char *masked_text = "x";
+    score_response_json(&b, "m", 1, &masked_text, &masked, 1, NULL, NULL, 0);
+    TEST_ASSERT(strstr(b.ptr, "\"logprob\":null,\"logit\":null") != NULL);
+    TEST_ASSERT(strstr(b.ptr, "inf") == NULL);
+    free(b.ptr);
+}
+
 static void test_detokenize_request_parse(void) {
     int *ids = NULL;
     int n = -1;
@@ -24031,6 +24393,7 @@ static void ds4_server_unit_tests_run(void) {
     test_tokenize_byte_offsets();
     test_tokenize_request_parse();
     test_detokenize_request_parse();
+    test_score_request_parse();
     test_model_alias_thinking_controls();
     test_api_thinking_controls_parse();
     test_render_think_max_prompt_prefix();
