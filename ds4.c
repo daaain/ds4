@@ -18944,6 +18944,18 @@ static bool metal_graph_directional_probe_enabled(const ds4_gpu_graph *g) {
  *     DS4_DIR_PROBE_RAW_ROWS   decode (default) | all
  *     DS4_DIR_PROBE_RAW_SLOTS  block (default, the stream mean) | streams
  *     DS4_DIR_PROBE_RAW_MAX_ROWS  passes wider than this are skipped (default 512)
+ *     DS4_DIR_PROBE_RAW_TAIL   N > 0: keep only the LAST N rows of EVERY pass,
+ *                              whatever its width (overrides ROWS and MAX_ROWS)
+ *
+ * TAIL exists for probe training: a falsehood probe reads the last token(s) of
+ * a transcript, and a transcript's final prefill chunk ends at its last token.
+ * MAX_ROWS cannot do that -- it skips a wide pass whole, and raising it to the
+ * 2048-row prefill quantum stages ~1.4 GiB and writes ~0.7 GB per chunk. With
+ * TAIL the capture reads a VIEW onto the pass's last N rows, the staging buffer
+ * is N rows, and each record's pos0 is the position of its first kept row, so
+ * the format and readers are unchanged. Earlier chunks of a long prompt also
+ * leave N rows each; a reader keeps the record whose pos0 + rows is the
+ * prompt's length.
  *
  * Format: a 24-byte header ("DSRW", n_layer, d_model, n_slot, flags, reserved),
  * then per pass {pos0, rows, n_slot} u32, rows*n_layer*n_slot*d_model f16, and
@@ -18976,7 +18988,7 @@ static struct {
     pthread_cond_t has_work, has_room;
     ds4_probe_raw_block *head, *tail;
     int depth, running, started;
-    uint32_t n_slot, max_rows, decode_only, mean_hc;
+    uint32_t n_slot, max_rows, decode_only, mean_hc, tail_rows;
     uint64_t written, skipped;
 } g_probe_raw = { .lock = PTHREAD_MUTEX_INITIALIZER,
                   .has_work = PTHREAD_COND_INITIALIZER,
@@ -19007,6 +19019,17 @@ static void *ds4_probe_raw_writer(void *unused) {
         free(b->half); free(b->ids); free(b);
     }
     return NULL;
+}
+
+/* How many of a pass's `rows` the raw capture keeps: the last `tail` rows in
+ * tail mode, otherwise all of them or none (decode-only, or wider than
+ * max_rows). The apply and the flush must agree, so both ask here. */
+static uint32_t probe_raw_kept_rows(uint32_t rows) {
+    if (g_probe_raw.tail_rows)
+        return rows < g_probe_raw.tail_rows ? rows : g_probe_raw.tail_rows;
+    if (rows > g_probe_raw.max_rows) return 0;
+    if (g_probe_raw.decode_only && rows != 1) return 0;
+    return rows;
 }
 
 static void metal_graph_directional_probe_init(ds4_gpu_graph *g) {
@@ -19183,6 +19206,13 @@ static void metal_graph_directional_probe_init(ds4_gpu_graph *g) {
                              ? (uint32_t)strtoul(max_env, NULL, 10) : 512u;
         if (g_probe_raw.max_rows == 0) g_probe_raw.max_rows = 1;
         g_probe_raw.n_slot = g_probe_raw.mean_hc ? 1u : (uint32_t)DS4_N_HC;
+        const char *tail_env = getenv("DS4_DIR_PROBE_RAW_TAIL");
+        g_probe_raw.tail_rows = tail_env && tail_env[0]
+                              ? (uint32_t)strtoul(tail_env, NULL, 10) : 0u;
+        if (g_probe_raw.tail_rows) {
+            g_probe_raw.max_rows = g_probe_raw.tail_rows;   /* staging is N rows */
+            g_probe_raw.decode_only = 0;
+        }
 
         char rraw[PATH_MAX];
         const char *rmark = strstr(raw_path, "%t");
@@ -19233,7 +19263,8 @@ static void metal_graph_directional_probe_init(ds4_gpu_graph *g) {
                     fprintf(stderr,
                             "ds4: raw residual capture -> %s (%s rows, %s, "
                             "max %u rows/pass, %.2f GiB staging)\n",
-                            rraw, g_probe_raw.decode_only ? "decode" : "all",
+                            rraw, g_probe_raw.tail_rows ? "tail" :
+                                  g_probe_raw.decode_only ? "decode" : "all",
                             g_probe_raw.mean_hc ? "stream mean" : "per stream",
                             g_probe_raw.max_rows,
                             (double)raw_bytes / (1024.0 * 1024.0 * 1024.0));
@@ -19288,22 +19319,22 @@ static bool metal_graph_flush_directional_probe(
      * on the thread that already owns the buffer, because it halves what the
      * queue carries; the disk write happens on the other thread, because that
      * is the part with unbounded latency. */
-    if (ok && g->directional_probe_raw && g_probe_raw.running &&
-        rows <= g_probe_raw.max_rows &&
-        (!g_probe_raw.decode_only || rows == 1)) {
-        const uint64_t n_raw = (uint64_t)rows * n_layers * g_probe_raw.n_slot *
+    const uint32_t kept = probe_raw_kept_rows(rows);
+    if (ok && g->directional_probe_raw && g_probe_raw.running && kept) {
+        const uint64_t n_raw = (uint64_t)kept * n_layers * g_probe_raw.n_slot *
                                (uint64_t)DS4_N_EMBD;
         float *rf = xmalloc((size_t)n_raw * sizeof(rf[0]));
         if (ds4_gpu_tensor_read(g->directional_probe_raw, 0, rf,
                                 n_raw * sizeof(rf[0])) != 0) {
             ds4_probe_raw_block *b = xmalloc(sizeof(*b));
             b->next = NULL;
-            b->pos0 = pos0; b->rows = rows; b->n_slot = g_probe_raw.n_slot;
+            b->pos0 = pos0 + (rows - kept); b->rows = kept;
+            b->n_slot = g_probe_raw.n_slot;
             b->n_half = n_raw;
             b->half = xmalloc((size_t)n_raw * sizeof(uint16_t));
             for (uint64_t i = 0; i < n_raw; i++) b->half[i] = f32_to_f16(rf[i]);
-            b->ids = xmalloc((size_t)rows * sizeof(int32_t));
-            for (uint32_t i = 0; i < rows; i++) {
+            b->ids = xmalloc((size_t)kept * sizeof(int32_t));
+            for (uint32_t i = 0; i < kept; i++) {
                 b->ids[i] = (rows == 1) ? (int32_t)token
                                         : (int32_t)DS4_DIR_PROBE_TOKEN_UNKNOWN;
             }
@@ -19358,15 +19389,22 @@ static bool metal_graph_apply_directional_probe(
     }
     /* Raw capture rides on the block point only: ffn_out is this layer's write
      * and the residual is what a lens and a refit are defined on. */
-    if (g->directional_probe_raw && point == DS4_DIR_PROBE_POINT_BLOCK &&
-        rows <= g_probe_raw.max_rows &&
-        (!g_probe_raw.decode_only || rows == 1)) {
-        if (!ds4_gpu_probe_capture_tensor(x, g->directional_probe_raw, il,
-                                          n_layers, DS4_N_EMBD, rows, n_hc,
+    const uint32_t kept = probe_raw_kept_rows(rows);
+    if (g->directional_probe_raw && point == DS4_DIR_PROBE_POINT_BLOCK && kept) {
+        /* Tail mode reads a view onto the last `kept` rows of x, so the kernel
+         * and the staging layout are exactly those of a `kept`-row pass. */
+        const uint64_t row_bytes = (uint64_t)DS4_N_EMBD * n_hc * sizeof(float);
+        ds4_gpu_tensor *xv = kept == rows ? NULL :
+            ds4_gpu_tensor_view(x, (uint64_t)(rows - kept) * row_bytes,
+                                (uint64_t)kept * row_bytes);
+        if (kept != rows && !xv) return false;
+        const bool cap = ds4_gpu_probe_capture_tensor(xv ? xv : x,
+                                          g->directional_probe_raw, il,
+                                          n_layers, DS4_N_EMBD, kept, n_hc,
                                           g_probe_raw.n_slot, 0,
-                                          (int)g_probe_raw.mean_hc)) {
-            return false;
-        }
+                                          (int)g_probe_raw.mean_hc);
+        if (xv) ds4_gpu_tensor_free(xv);
+        if (!cap) return false;
     }
     /* Flush on the LAST point of the LAST layer: by then every slot of this
      * forward pass has been written, and the block output is the last thing
