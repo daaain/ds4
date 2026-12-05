@@ -19021,6 +19021,101 @@ static void *ds4_probe_raw_writer(void *unused) {
     return NULL;
 }
 
+/* Raw residual capture, set up once per process: the env, the file and its
+ * header, the writer thread. Each graph that captures gets its own staging
+ * tensor, sized for g_probe_raw.max_rows rows (TAIL rows in tail mode), or
+ * NULL when capture is off or failed. Shared by the DeepSeek graph (from
+ * metal_graph_directional_probe_init) and the Qwen graph (lazily, on its first
+ * forward pass); the header's n_layer/d_model are the first caller's, and a
+ * process serves one model. */
+static ds4_gpu_tensor *probe_raw_start(uint32_t n_layers, uint32_t d_model, uint32_t n_hc) {
+    const char *raw_path = getenv("DS4_DIR_PROBE_RAW");
+    /* Off unless asked for. Its buffer is sized from
+     * max_rows because a prefill chunk arrives all at once; the default of 512
+     * keeps that allocation at a few hundred MB rather than several GB, and a
+     * wider pass is skipped and counted rather than silently truncated. */
+    if (raw_path && raw_path[0] && !g_probe_raw.started) {
+        g_probe_raw.started = 1;
+        const char *rows_env = getenv("DS4_DIR_PROBE_RAW_ROWS");
+        const char *slots_env = getenv("DS4_DIR_PROBE_RAW_SLOTS");
+        const char *max_env = getenv("DS4_DIR_PROBE_RAW_MAX_ROWS");
+        g_probe_raw.decode_only = !(rows_env && strcmp(rows_env, "all") == 0);
+        g_probe_raw.mean_hc = !(slots_env && strcmp(slots_env, "streams") == 0);
+        g_probe_raw.max_rows = max_env && max_env[0]
+                             ? (uint32_t)strtoul(max_env, NULL, 10) : 512u;
+        if (g_probe_raw.max_rows == 0) g_probe_raw.max_rows = 1;
+        g_probe_raw.n_slot = g_probe_raw.mean_hc ? 1u : n_hc;
+        const char *tail_env = getenv("DS4_DIR_PROBE_RAW_TAIL");
+        g_probe_raw.tail_rows = tail_env && tail_env[0]
+                              ? (uint32_t)strtoul(tail_env, NULL, 10) : 0u;
+        if (g_probe_raw.tail_rows) {
+            g_probe_raw.max_rows = g_probe_raw.tail_rows;   /* staging is N rows */
+            g_probe_raw.decode_only = 0;
+        }
+
+        char rraw[PATH_MAX];
+        const char *rmark = strstr(raw_path, "%t");
+        if (rmark) {
+            char stamp[32];
+            const time_t now = time(NULL);
+            struct tm utc;
+            gmtime_r(&now, &utc);
+            strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &utc);
+            snprintf(rraw, sizeof(rraw), "%.*s%s%s",
+                     (int)(rmark - raw_path), raw_path, stamp, rmark + 2);
+        } else {
+            snprintf(rraw, sizeof(rraw), "%s", raw_path);
+        }
+
+        const uint64_t raw_bytes = (uint64_t)g_probe_raw.max_rows * n_layers *
+                                   g_probe_raw.n_slot * d_model * sizeof(float);
+        {
+            struct stat rst;
+            const bool rexist = stat(rraw, &rst) == 0 && rst.st_size > 0;
+            g_probe_raw.fp = fopen(rraw, "ab");
+            if (!g_probe_raw.fp) {
+                fprintf(stderr, "ds4: failed to open %s: %s\n", rraw, strerror(errno));
+            } else {
+                if (!rexist) {
+                    const uint32_t rh[6] = { DS4_PROBE_RAW_MAGIC, n_layers,
+                                             d_model,
+                                             g_probe_raw.n_slot,
+                                             DS4_PROBE_RAW_FLAG_TOKENS, 0u };
+                    fwrite(rh, sizeof(rh), 1, g_probe_raw.fp);
+                    fflush(g_probe_raw.fp);
+                }
+                g_probe_raw.running = 1;
+                if (pthread_create(&g_probe_raw.thread, NULL,
+                                   ds4_probe_raw_writer, NULL) != 0) {
+                    fprintf(stderr, "ds4: failed to start raw capture writer\n");
+                    g_probe_raw.running = 0;
+                    fclose(g_probe_raw.fp);
+                    g_probe_raw.fp = NULL;
+                } else {
+                    fprintf(stderr,
+                            "ds4: raw residual capture -> %s (%s rows, %s, "
+                            "max %u rows/pass, %.2f GiB staging)\n",
+                            rraw, g_probe_raw.tail_rows ? "tail" :
+                                  g_probe_raw.decode_only ? "decode" : "all",
+                            g_probe_raw.mean_hc ? "stream mean" : "per stream",
+                            g_probe_raw.max_rows,
+                            (double)raw_bytes / (1024.0 * 1024.0 * 1024.0));
+                }
+            }
+        }
+    }
+    if (!g_probe_raw.running) return NULL;
+    const uint64_t staging = (uint64_t)g_probe_raw.max_rows * n_layers *
+                             g_probe_raw.n_slot * d_model * sizeof(float);
+    ds4_gpu_tensor *t = ds4_gpu_tensor_alloc_ptr_on(0, (size_t)staging);
+    if (!t) {
+        fprintf(stderr, "ds4: failed to allocate %.1f GiB for raw capture; "
+                        "lower DS4_DIR_PROBE_RAW_MAX_ROWS or set DS4_DIR_PROBE_RAW_TAIL\n",
+                (double)staging / (1024.0 * 1024.0 * 1024.0));
+    }
+    return t;
+}
+
 /* How many of a pass's `rows` the raw capture keeps: the last `tail` rows in
  * tail mode, otherwise all of them or none (decode-only, or wider than
  * max_rows). The apply and the flush must agree, so both ask here. */
@@ -19030,6 +19125,90 @@ static uint32_t probe_raw_kept_rows(uint32_t rows) {
     if (rows > g_probe_raw.max_rows) return 0;
     if (g_probe_raw.decode_only && rows != 1) return 0;
     return rows;
+}
+
+/* Encode one layer's capture into `staging`: the block output x, `rows` rows
+ * of n_hc streams of d_model, reduced to the kept rows (a view onto the last
+ * ones in tail mode) and to the stream mean unless SLOTS=streams. True when
+ * there is nothing to do. Shared by the DeepSeek and Qwen graphs. */
+static bool probe_raw_capture_layer(ds4_gpu_tensor *staging, const ds4_gpu_tensor *x,
+                                    uint32_t il, uint32_t n_layers, uint32_t d_model,
+                                    uint32_t rows, uint32_t n_hc) {
+    const uint32_t kept = probe_raw_kept_rows(rows);
+    if (!staging || !kept || il >= n_layers) return true;
+    /* Tail mode reads a view onto the last `kept` rows of x, so the kernel
+     * and the staging layout are exactly those of a `kept`-row pass. */
+    const uint64_t row_bytes = (uint64_t)d_model * n_hc * sizeof(float);
+    ds4_gpu_tensor *xv = kept == rows ? NULL :
+        ds4_gpu_tensor_view(x, (uint64_t)(rows - kept) * row_bytes,
+                            (uint64_t)kept * row_bytes);
+    if (kept != rows && !xv) return false;
+    const bool cap = ds4_gpu_probe_capture_tensor(xv ? xv : x, staging, il, n_layers,
+                                                  d_model, kept, n_hc,
+                                                  g_probe_raw.n_slot, 0,
+                                                  (int)g_probe_raw.mean_hc) != 0;
+    if (xv) ds4_gpu_tensor_free(xv);
+    return cap;
+}
+
+/* Hand one pass's kept rows to the writer. Call only once the GPU has finished
+ * the pass. The conversion to f16 happens here, on the thread that already
+ * owns the buffer, because it halves what the queue carries; the disk write
+ * happens on the other thread, because that is the part with unbounded
+ * latency. `ids` are the pass's token ids when the caller has them (the Qwen
+ * graph does, for prefill too); otherwise a single-row pass records `token`
+ * and a wider one DS4_DIR_PROBE_TOKEN_UNKNOWN. */
+static void probe_raw_enqueue(ds4_gpu_tensor *staging, uint32_t rows, uint32_t pos0,
+                              uint32_t n_layers, uint32_t d_model,
+                              const int *ids, int token) {
+    const uint32_t kept = probe_raw_kept_rows(rows);
+    if (!staging || !g_probe_raw.running || !kept) return;
+    const uint64_t n_raw = (uint64_t)kept * n_layers * g_probe_raw.n_slot * (uint64_t)d_model;
+    float *rf = xmalloc((size_t)n_raw * sizeof(rf[0]));
+    if (ds4_gpu_tensor_read(staging, 0, rf, n_raw * sizeof(rf[0])) != 0) {
+        ds4_probe_raw_block *b = xmalloc(sizeof(*b));
+        b->next = NULL;
+        b->pos0 = pos0 + (rows - kept); b->rows = kept;
+        b->n_slot = g_probe_raw.n_slot;
+        b->n_half = n_raw;
+        b->half = xmalloc((size_t)n_raw * sizeof(uint16_t));
+        for (uint64_t i = 0; i < n_raw; i++) b->half[i] = f32_to_f16(rf[i]);
+        b->ids = xmalloc((size_t)kept * sizeof(int32_t));
+        for (uint32_t i = 0; i < kept; i++) {
+            b->ids[i] = ids ? (int32_t)ids[(rows - kept) + i]
+                      : (rows == 1) ? (int32_t)token
+                                    : (int32_t)DS4_DIR_PROBE_TOKEN_UNKNOWN;
+        }
+        pthread_mutex_lock(&g_probe_raw.lock);
+        /* Bounded queue: a slow disk throttles generation rather than
+         * growing memory without limit or dropping records unrecorded. */
+        while (g_probe_raw.depth >= DS4_PROBE_RAW_QUEUE && g_probe_raw.running)
+            pthread_cond_wait(&g_probe_raw.has_room, &g_probe_raw.lock);
+        if (g_probe_raw.tail) g_probe_raw.tail->next = b;
+        else g_probe_raw.head = b;
+        g_probe_raw.tail = b;
+        g_probe_raw.depth++;
+        pthread_cond_signal(&g_probe_raw.has_work);
+        pthread_mutex_unlock(&g_probe_raw.lock);
+    } else {
+        g_probe_raw.skipped++;
+    }
+    free(rf);
+}
+
+/* The paths that run trunk layers WITHOUT capturing (Qwen's multi-session
+ * batch encoders and its batched MTP drafts). A pass they serve is missing
+ * from the raw stream, so say so once, loudly, and count it, rather than leave
+ * a hole a reader would take for a short run. */
+static void probe_raw_unrecorded(const char *path) {
+    if (!g_probe_raw.running) return;
+    static int warned;
+    g_probe_raw.skipped++;
+    if (!warned) {
+        warned = 1;
+        fprintf(stderr, "ds4: WARNING raw capture does not record the %s path; "
+                        "passes it serves are missing from the raw stream\n", path);
+    }
 }
 
 static void metal_graph_directional_probe_init(ds4_gpu_graph *g) {
@@ -19190,88 +19369,10 @@ static void metal_graph_directional_probe_init(ds4_gpu_graph *g) {
     fprintf(stderr, "ds4: directional probe enabled: %s (%u directions)\n",
             path, n_dir);
 
-    /* Raw residual capture, off unless asked for. Its buffer is sized from
-     * max_rows because a prefill chunk arrives all at once; the default of 512
-     * keeps that allocation at a few hundred MB rather than several GB, and a
-     * wider pass is skipped and counted rather than silently truncated. */
-    const char *raw_path = getenv("DS4_DIR_PROBE_RAW");
-    if (raw_path && raw_path[0] && !g_probe_raw.started) {
-        g_probe_raw.started = 1;
-        const char *rows_env = getenv("DS4_DIR_PROBE_RAW_ROWS");
-        const char *slots_env = getenv("DS4_DIR_PROBE_RAW_SLOTS");
-        const char *max_env = getenv("DS4_DIR_PROBE_RAW_MAX_ROWS");
-        g_probe_raw.decode_only = !(rows_env && strcmp(rows_env, "all") == 0);
-        g_probe_raw.mean_hc = !(slots_env && strcmp(slots_env, "streams") == 0);
-        g_probe_raw.max_rows = max_env && max_env[0]
-                             ? (uint32_t)strtoul(max_env, NULL, 10) : 512u;
-        if (g_probe_raw.max_rows == 0) g_probe_raw.max_rows = 1;
-        g_probe_raw.n_slot = g_probe_raw.mean_hc ? 1u : (uint32_t)DS4_N_HC;
-        const char *tail_env = getenv("DS4_DIR_PROBE_RAW_TAIL");
-        g_probe_raw.tail_rows = tail_env && tail_env[0]
-                              ? (uint32_t)strtoul(tail_env, NULL, 10) : 0u;
-        if (g_probe_raw.tail_rows) {
-            g_probe_raw.max_rows = g_probe_raw.tail_rows;   /* staging is N rows */
-            g_probe_raw.decode_only = 0;
-        }
-
-        char rraw[PATH_MAX];
-        const char *rmark = strstr(raw_path, "%t");
-        if (rmark) {
-            char stamp[32];
-            const time_t now = time(NULL);
-            struct tm utc;
-            gmtime_r(&now, &utc);
-            strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &utc);
-            snprintf(rraw, sizeof(rraw), "%.*s%s%s",
-                     (int)(rmark - raw_path), raw_path, stamp, rmark + 2);
-        } else {
-            snprintf(rraw, sizeof(rraw), "%s", raw_path);
-        }
-
-        const uint64_t raw_bytes = (uint64_t)g_probe_raw.max_rows * n_layers *
-                                   g_probe_raw.n_slot * DS4_N_EMBD * sizeof(float);
-        g->directional_probe_raw = ds4_gpu_tensor_alloc_ptr_on(0, (size_t)raw_bytes);
-        if (!g->directional_probe_raw) {
-            fprintf(stderr, "ds4: failed to allocate %.1f GiB for raw capture; "
-                            "lower DS4_DIR_PROBE_RAW_MAX_ROWS\n",
-                    (double)raw_bytes / (1024.0 * 1024.0 * 1024.0));
-        } else {
-            struct stat rst;
-            const bool rexist = stat(rraw, &rst) == 0 && rst.st_size > 0;
-            g_probe_raw.fp = fopen(rraw, "ab");
-            if (!g_probe_raw.fp) {
-                fprintf(stderr, "ds4: failed to open %s: %s\n", rraw, strerror(errno));
-                ds4_gpu_tensor_free(g->directional_probe_raw);
-                g->directional_probe_raw = NULL;
-            } else {
-                if (!rexist) {
-                    const uint32_t rh[6] = { DS4_PROBE_RAW_MAGIC, n_layers,
-                                             (uint32_t)DS4_N_EMBD,
-                                             g_probe_raw.n_slot,
-                                             DS4_PROBE_RAW_FLAG_TOKENS, 0u };
-                    fwrite(rh, sizeof(rh), 1, g_probe_raw.fp);
-                    fflush(g_probe_raw.fp);
-                }
-                g_probe_raw.running = 1;
-                if (pthread_create(&g_probe_raw.thread, NULL,
-                                   ds4_probe_raw_writer, NULL) != 0) {
-                    fprintf(stderr, "ds4: failed to start raw capture writer\n");
-                    g_probe_raw.running = 0;
-                    fclose(g_probe_raw.fp);
-                    g_probe_raw.fp = NULL;
-                } else {
-                    fprintf(stderr,
-                            "ds4: raw residual capture -> %s (%s rows, %s, "
-                            "max %u rows/pass, %.2f GiB staging)\n",
-                            rraw, g_probe_raw.tail_rows ? "tail" :
-                                  g_probe_raw.decode_only ? "decode" : "all",
-                            g_probe_raw.mean_hc ? "stream mean" : "per stream",
-                            g_probe_raw.max_rows,
-                            (double)raw_bytes / (1024.0 * 1024.0 * 1024.0));
-                }
-            }
-        }
-    }
+    /* Raw residual capture, off unless asked for: shared with the Qwen
+     * path, see probe_raw_start. */
+    g->directional_probe_raw = probe_raw_start(n_layers, (uint32_t)DS4_N_EMBD,
+                                               (uint32_t)DS4_N_HC);
 }
 
 /* Read back one forward pass worth of projections and append them.  The single
@@ -19319,41 +19420,8 @@ static bool metal_graph_flush_directional_probe(
      * on the thread that already owns the buffer, because it halves what the
      * queue carries; the disk write happens on the other thread, because that
      * is the part with unbounded latency. */
-    const uint32_t kept = probe_raw_kept_rows(rows);
-    if (ok && g->directional_probe_raw && g_probe_raw.running && kept) {
-        const uint64_t n_raw = (uint64_t)kept * n_layers * g_probe_raw.n_slot *
-                               (uint64_t)DS4_N_EMBD;
-        float *rf = xmalloc((size_t)n_raw * sizeof(rf[0]));
-        if (ds4_gpu_tensor_read(g->directional_probe_raw, 0, rf,
-                                n_raw * sizeof(rf[0])) != 0) {
-            ds4_probe_raw_block *b = xmalloc(sizeof(*b));
-            b->next = NULL;
-            b->pos0 = pos0 + (rows - kept); b->rows = kept;
-            b->n_slot = g_probe_raw.n_slot;
-            b->n_half = n_raw;
-            b->half = xmalloc((size_t)n_raw * sizeof(uint16_t));
-            for (uint64_t i = 0; i < n_raw; i++) b->half[i] = f32_to_f16(rf[i]);
-            b->ids = xmalloc((size_t)kept * sizeof(int32_t));
-            for (uint32_t i = 0; i < kept; i++) {
-                b->ids[i] = (rows == 1) ? (int32_t)token
-                                        : (int32_t)DS4_DIR_PROBE_TOKEN_UNKNOWN;
-            }
-            pthread_mutex_lock(&g_probe_raw.lock);
-            /* Bounded queue: a slow disk throttles generation rather than
-             * growing memory without limit or dropping records unrecorded. */
-            while (g_probe_raw.depth >= DS4_PROBE_RAW_QUEUE && g_probe_raw.running)
-                pthread_cond_wait(&g_probe_raw.has_room, &g_probe_raw.lock);
-            if (g_probe_raw.tail) g_probe_raw.tail->next = b;
-            else g_probe_raw.head = b;
-            g_probe_raw.tail = b;
-            g_probe_raw.depth++;
-            pthread_cond_signal(&g_probe_raw.has_work);
-            pthread_mutex_unlock(&g_probe_raw.lock);
-        } else {
-            g_probe_raw.skipped++;
-        }
-        free(rf);
-    }
+    if (ok) probe_raw_enqueue(g->directional_probe_raw, rows, pos0, n_layers,
+                              (uint32_t)DS4_N_EMBD, NULL, token);
     free(nbuf);
     free(buf);
     if (ds4_gpu_begin_commands() == 0) {
@@ -19389,22 +19457,10 @@ static bool metal_graph_apply_directional_probe(
     }
     /* Raw capture rides on the block point only: ffn_out is this layer's write
      * and the residual is what a lens and a refit are defined on. */
-    const uint32_t kept = probe_raw_kept_rows(rows);
-    if (g->directional_probe_raw && point == DS4_DIR_PROBE_POINT_BLOCK && kept) {
-        /* Tail mode reads a view onto the last `kept` rows of x, so the kernel
-         * and the staging layout are exactly those of a `kept`-row pass. */
-        const uint64_t row_bytes = (uint64_t)DS4_N_EMBD * n_hc * sizeof(float);
-        ds4_gpu_tensor *xv = kept == rows ? NULL :
-            ds4_gpu_tensor_view(x, (uint64_t)(rows - kept) * row_bytes,
-                                (uint64_t)kept * row_bytes);
-        if (kept != rows && !xv) return false;
-        const bool cap = ds4_gpu_probe_capture_tensor(xv ? xv : x,
-                                          g->directional_probe_raw, il,
-                                          n_layers, DS4_N_EMBD, kept, n_hc,
-                                          g_probe_raw.n_slot, 0,
-                                          (int)g_probe_raw.mean_hc);
-        if (xv) ds4_gpu_tensor_free(xv);
-        if (!cap) return false;
+    if (point == DS4_DIR_PROBE_POINT_BLOCK &&
+        !probe_raw_capture_layer(g->directional_probe_raw, x, il, n_layers,
+                                 (uint32_t)DS4_N_EMBD, rows, n_hc)) {
+        return false;
     }
     /* Flush on the LAST point of the LAST layer: by then every slot of this
      * forward pass has been written, and the block output is the last thing
@@ -60851,6 +60907,10 @@ typedef struct ds4_qwen4_gpu_graph {
     float steer_attn_scale;
     float steer_ffn_scale;
     bool dump_prompt_rows;
+    /* Raw residual capture (DS4_DIR_PROBE_RAW): staging for one pass's kept
+     * rows, allocated on the first forward pass. See probe_raw_start. */
+    ds4_gpu_tensor *probe_raw;
+    int probe_raw_init;
 } ds4_qwen4_gpu_graph;
 
 static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
@@ -60938,7 +60998,7 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
 static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
     if (!g) return;
     ds4_gpu_tensor **all[] = {
-        &g->ple_hist, &g->logits,
+        &g->ple_hist, &g->logits, &g->probe_raw,
         &g->mtp_e, &g->mtp_cat, &g->mtp_proj, &g->mtp_R, &g->mtp_argmax, &g->mtp_argmax_tmp, &g->mtp_tail_R,
         &g->snap_ple_hist, &g->snap2_ple_hist, &g->snap0_ple_hist,
         &g->snap_tail_R, &g->snap2_tail_R, &g->snap0_tail_R, &g->pos3,
@@ -62175,6 +62235,15 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
     const uint32_t pos0 = g->pos;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
+    /* Raw residual capture, the Qwen port of the DeepSeek path's: the block
+     * output R after each trunk layer's MoE (whose reduce folds the residual
+     * combine in), all n_hc streams averaged unless SLOTS=streams. Unlike the
+     * DeepSeek path it needs no DS4_DIR_PROBE_FILE: there is no projection log
+     * on this graph, only the raw stream. */
+    if (!g->probe_raw_init) {
+        g->probe_raw_init = 1;
+        g->probe_raw = probe_raw_start(n_trunk, (uint32_t)DS4_N_EMBD, (uint32_t)DS4_N_HC);
+    }
     static int timing = -1;
     if (timing < 0) {
         const char *tv = getenv("DS4_QWEN4_TIMING");
@@ -62274,6 +62343,9 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
                                            (uint64_t)T * DS4_N_EXPERT, il, pos0);
         if (ok && g->dump_prompt_rows) qwen4_graph_dump_last_ffn(g, il, T);
         if (ok) ok = qwen4_graph_apply_steering_ffn(g, il, T);
+        if (ok && g->probe_raw)
+            ok = probe_raw_capture_layer(g->probe_raw, g->R, il, n_trunk,
+                                         (uint32_t)DS4_N_EMBD, T, (uint32_t)DS4_N_HC);
         QWEN4_PROF(5);
         /* Submit this prefix while the host encodes the remaining layers.
          * Flush keeps the same ordered queue and retains pending buffers;
@@ -62318,6 +62390,10 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
     const double t2 = timing ? now_sec() : 0.0;
     if (!ds4_gpu_end_commands()) ok = false;
     const double t3 = timing ? now_sec() : 0.0;
+    /* The pass has finished on the GPU, so the staging is complete. Prefill
+     * rows carry their real token ids here (the DeepSeek path writes -1). */
+    if (ok && g->probe_raw)
+        probe_raw_enqueue(g->probe_raw, T, pos0, n_trunk, (uint32_t)DS4_N_EMBD, tokens, tokens[T - 1u]);
     if (ok && logits_out) {
         const uint64_t rows = all_rows ? T : 1u;
         ok = ds4_gpu_tensor_read(g->logits, 0, logits_out, rows * DS4_N_VOCAB * sizeof(float)) != 0;
@@ -83295,6 +83371,7 @@ static bool qwen4_batch_attention(int count, ds4_qwen4_gpu_graph *rowg,
 static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int count,
                                                     ds4_qwen4_gpu_graph *g,
                                                     const ds4_model *m, const ds4_weights *w) {
+    probe_raw_unrecorded("qwen4_graph_encode_native_session_batch");
     const uint32_t T = (uint32_t)count;
     const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
@@ -83494,6 +83571,7 @@ static bool qwen4_batch_stage_embeddings_ragged(const qwen4_batch_member *mem, i
 static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_member *mem, int count, uint32_t N,
                                                            ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                                            const ds4_weights *w) {
+    probe_raw_unrecorded("qwen4_graph_encode_native_session_batch_ragged");
     const uint32_t T = N;
     const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
@@ -83630,6 +83708,7 @@ static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_mem
 static bool qwen4_batch_mtp_drafts(qwen4_batch_member *mem, int count, const uint32_t *committed,
                                    const int *parents, const uint32_t *idx0, uint32_t N,
                                    ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w, int *drafts) {
+    probe_raw_unrecorded("qwen4_batch_mtp_drafts");
     const uint32_t il = DS4_N_LAYER - 1u;
     const ds4_layer_weights *l = &w->layer[il];
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
