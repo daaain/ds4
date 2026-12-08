@@ -81,7 +81,10 @@ a small native inference engine optimized first for
 **DeepSeek V4 Flash** (including the experimental vision model),
 **DeepSeek V4.1 Flash** (Metal, and text inference on CUDA),
 and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
-**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal and CUDA). The code is self-contained and
+**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA and ROCm on Strix Halo).
+If you want a smaller model that answers quickly, we also support
+**Qwen4-35B-A3B** for text on Metal, CUDA and ROCm.
+The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
 GGUF files the project produces, that are part of the project
 itself.
@@ -211,6 +214,18 @@ behind the work, and `/hints off` to stop them. Changes take effect at the next
 conversation boundary without rebuilding the cached context. New and resumed
 sessions start with hints off.
 
+The agent can look up an earlier exchange with ordinary shell commands. For
+example, `grep -nF 'build failed' "$DS4_CHAT_LOG"` finds the original lines
+even after context compaction. The file lives under `~/.ds4/chatlogs/` and
+records each line of your messages and the agent's replies with a turn number
+and a speaker. Tool entries give the name, path when available, and outcome.
+Private reasoning and tool output are omitted.
+
+Each new chat gets its own file. When you resume a saved session, the new log
+starts with the history up to that save. For sessions saved by older versions,
+the agent can recover only the messages still in the saved context. The logs
+stay on disk after exit and are readable only by your user by default.
+
 Sessions are stored in `~/.ds4/kvcache`:
 
 | Command | Action |
@@ -262,10 +277,33 @@ Add `--mtp` for speculative decoding. The larger
 with `./download_model.sh qwen38-vision` and pass it with `--vision`.
 See [Qwen setup](docs/QWEN38_FLASH_NEXT.md) for details.
 
-Speculative decoding is opt-in. GLM and Qwen use `--mtp`; V4 Flash DSpark needs a matching
-support GGUF. It can improve generation, but not every workload benefits.
-Read [speculative decoding](docs/SPECULATIVE_DECODING.md) for setup and the
-difference between default opportunistic sampling and `--mtp-exact-sampling`.
+With **Qwen4-35B-A3B** we keep just the routed experts at 4 bits. The n-gram
+table takes up 38 GiB of the 61 GiB GGUF, but you can leave it on the SSD.
+That's how we ran it on the three machines we used for development. We fed
+it the first 8,192 tokens of *I promessi sposi* and let it write another 96.
+We used greedy decoding and a warm disk cache. Speeds are in tokens/s.
+
+| Machine | Read the prompt | Generate | Generate with `--mtp` |
+| --- | ---: | ---: | ---: |
+| M5 Max (40 GPU cores, Metal) | 1,832 | 69.2 | 79.3 |
+| DGX Spark (CUDA) | 2,300 | 35.7 | 40.5 |
+| Gorgon Halo (Radeon 8065S, ROCm) | 1,445 | 25.5 | 30.1 |
+
+```sh
+./download_model.sh qwen4-35b-q4k
+./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf
+```
+
+How much `--mtp` helps depends on the text. When we tried 1,024 tokens
+of C from Redis, the Mac went from 71 to 105 tokens/s, the Spark from
+36 to 50 and Gorgon from 26 to 38.
+See the [Qwen4 guide](docs/QWEN4_35B.md) for other prompt lengths, the
+draft settings and the original BF16 model.
+
+Speculative decoding is opt-in. GLM and Qwen use `--mtp`. V4 Flash DSpark
+needs a matching support GGUF. Qwen4-35B uses exact sampling automatically.
+See [speculative decoding](docs/SPECULATIVE_DECODING.md) for setup and
+when to use `--mtp-exact-sampling` with the other models.
 
 ### Output and power
 
@@ -289,6 +327,23 @@ existing KV cache. See [steering documentation](dir-steering/README.md).
 `--prefix-file FILE` preloads complete `USER:` / `ASSISTANT:` pairs before
 the live conversation. A turn marker must start a line, roles must alternate,
 and the last turn must be `ASSISTANT:`.
+
+### Perplexity
+
+How surprising is a piece of code to the model? You can try it on DwarfStar
+itself and compare two quantizations of the same model.
+
+```sh
+./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --perplexity-file ds4.c -n 1000
+```
+
+DwarfStar reads the first 32 tokens as context. Then, for each of the next
+1,000 tokens, it measures the probability the model gave the token that
+actually comes next in the file. The text is used as is, without any chat
+formatting. `avg_nll` is log perplexity in nats per token and `ppl` is its
+exponential. Lower means the model found the text more predictable.
+Use the same file, tokenizer and number of scored tokens for both runs.
+The prefix and the tokens you score must fit in `--ctx`.
 
 ## Capability Evaluation
 
@@ -322,6 +377,7 @@ DGX Spark results, comparison conditions, and benchmark commands.
 
 - [Models and vision](docs/MODELS.md): Flash, PRO, GLM, Qwen, and matching encoders.
 - [Qwen3.8 Flash Next](docs/QWEN38_FLASH_NEXT.md): model setup, MTP, vision, and validation.
+- [Qwen4-35B-A3B](docs/QWEN4_35B.md) covers the original BF16 model, calibrated Q4 expert weights and n-gram memory options.
 - [SSD streaming](docs/SSD_STREAMING.md): run larger than RAM and size the cache.
 - [Inference across machines](docs/DISTRIBUTED.md): two-Mac TP/RDMA and layer pipelines.
 - [Speculative decoding](docs/SPECULATIVE_DECODING.md): DSpark, GLM and Qwen MTP, and sampling.
