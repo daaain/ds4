@@ -8,40 +8,89 @@
 
 # This fork: DwarfStar as an instrument
 
-A fork of DwarfStar carrying interpretability instrumentation: read a direction
-inside the graph while the model runs, steer along one, and see which MoE
-experts were chosen. Everything here is additive -- no upstream behaviour
-changes except the two defaults noted at the end.
+A fork of DwarfStar carrying interpretability instrumentation:
+- read the residual stream inside the graph while the model runs, as
+  projections onto chosen directions or as raw rows for training probes;
+- score a model's own yes/no verdict without sampling;
+- steer along a direction;
+- see which MoE experts were chosen.
 
-Used by [`ds4-forensics`](../ds4-forensics), whose `CLAUDE.md` carries the
-traps these features can hide (cached prefills that log nothing, silent row
-caps, attention-sink rows) and is worth reading before trusting a number.
+Everything here is additive. No upstream behaviour changes except the two
+defaults noted at the end.
+
+| model | projection log | raw capture | steering | expert profile |
+|---|---|---|---|---|
+| DeepSeek V4 Flash | yes | yes | yes | yes (Metal, decode only) |
+| Qwen3.8 Flash Next | -- | yes | upstream's | -- |
+| Qwen4-35B-A3B | -- | shares the Qwen graph; not yet validated | upstream's | -- |
+
+It was built for a white-box replication of two papers on lying and
+concealment in language models:
+- *Model Forensics* (Singh et al.);
+- *Telling FIBS Probes Effectively Detect Sabotage and Catch Unverbalized
+  Deception* (Hollinsworth et al.).
+
+The analysis code lives in a separate repository, not yet public.
+
+**Before trusting a number from it**, know the ways these features fail
+silently:
+- A prefill served from the prompt cache logs no rows at all.
+- Raw capture skips any pass wider than `DS4_DIR_PROBE_RAW_MAX_ROWS` (default
+  512, under the 2,048-row prefill quantum) without a word.
+- The raw writer lags the HTTP response.
+- Prefill rows on DeepSeek carry no token ids.
+- The first few positions are attention sinks and dominate any row mean.
+- `/v1/tokenize` offsets are **bytes**, not characters.
 
 ### Endpoints
 
 | endpoint | what it does |
 |---|---|
+| `POST /v1/chat/completions` with `"score"` | Score instead of generate: `{"score": {"prefix", "candidates", "top_logprobs"}}`. It renders the messages exactly as a chat request would and appends `prefix` to the rendered text, as the start of the assistant's reply. Then it prefills once and returns the log-softmax at the last position for each candidate (each must be exactly one token) and for the top k. Nothing is sampled. This is the "self-report" baseline for falsehood probes: log p(No) − log p(Yes) after a follow-up question. |
 | `GET/POST /v1/steering` | Read or change steering on a live server: `{file, ffn, attn, redirect_ffn, redirect_attn, reprefill}`. `file: null` clears. `reprefill: true` invalidates the session so the next pass is a cold prefill. |
 | `POST /v1/tokenize` | Text to token ids, **with byte offsets**, so a row can be tied to a span of the prompt. |
 | `POST /v1/detokenize` | Ids back to text, also with byte offsets. |
-| `POST /v1/expert_profile` | `{path, reset}` -- write the MoE routing profile as it stands and zero the counters. Both optional. Needs `DS4_EXPERT_PROFILE`; Metal only. |
+| `POST /v1/expert_profile` | `{path, reset}`: write the MoE routing profile as it stands and zero the counters. Both optional. Needs `DS4_EXPERT_PROFILE`; Metal only. |
 
-### Directional probe
+### Directional probe and raw capture
 
-Logs the projection of the residual onto a set of directions, in-graph, without
-the stall of a full activation dump. A probe file is plain
-`[n_dir][n_layer][d_model]` float32.
+The probe logs the projection of the residual onto a set of directions,
+in-graph, without the stall of a full activation dump. A probe file is plain
+`[n_dir][n_layer][d_model]` float32. DeepSeek only.
 
 | variable | what it does |
 |---|---|
 | `DS4_DIR_PROBE_FILE` | The directions to project onto. Initialises lazily on the first request. |
-| `DS4_DIR_PROBE_LOG` | Where to write. `%t` expands to a UTC timestamp; the log is **append-only** and refuses a log whose header disagrees with the current probe file. |
+| `DS4_DIR_PROBE_LOG` | Where to write. `%t` expands to a UTC timestamp. The log is **append-only** and refuses a log whose header disagrees with the current probe file. |
 | `DS4_DIR_PROBE_POINT_BLOCK`, `DS4_DIR_PROBE_POINT_FFN_OUT` | Which point in the block to read. |
-| `DS4_DIR_PROBE_RAW`, `_ROWS`, `_MAX_ROWS`, `_SLOTS` | Capture raw residual rows instead of projections. Expensive: ~352 KB per generated token. |
 
-Log format is versioned in the magic: `DSPB` v1, `DSPC` v2 adds the token id of
-every decode row, `DSPD` v3 adds a per-mHC-stream slot axis and the activation
-norm (so a projection can be turned into a cosine).
+Log format is versioned in the magic:
+- `DSPB`: v1.
+- `DSPC`: v2, adds the token id of every decode row.
+- `DSPD`: v3, adds a per-mHC-stream slot axis and the activation norm, so a
+  projection can be turned into a cosine.
+
+**Raw capture** writes the residual rows themselves (the block output after
+each layer), for fitting probes offline.
+
+| variable | what it does |
+|---|---|
+| `DS4_DIR_PROBE_RAW` | The file to append raw rows to. Enough on its own on the Qwen graph; DeepSeek also needs a probe file. |
+| `DS4_DIR_PROBE_RAW_ROWS` | `decode` (default) or `all`. |
+| `DS4_DIR_PROBE_RAW_SLOTS` | `block` (default, the mean over mHC streams) or `streams`. |
+| `DS4_DIR_PROBE_RAW_MAX_ROWS` | Passes wider than this are skipped (default 512). Set it to 2,048 to capture whole prefills. |
+| `DS4_DIR_PROBE_RAW_TAIL` | N > 0 keeps only the **last N rows of every pass**, which is what a probe reading a transcript's final tokens needs. Each record's `pos0` is its first kept row, so readers are unchanged. |
+
+Each mode was validated against an independent record:
+- DeepSeek: captured rows projected onto the probe directions reproduce the
+  projection log to 1.2e-4.
+- Qwen3.8: captured rows match the graph's own CPU debug dump of the same
+  tensor at all 48 layers (cos 1.000000).
+
+On the Qwen graph, prefill rows carry real token ids. The multi-session batch
+encoders and batched MTP drafts do not capture; they warn once rather than
+leave a silent hole. Expensive: about 352 KB per generated token at full
+width.
 
 ### Expert profile
 
@@ -49,16 +98,27 @@ norm (so a projection can be turned into a cosine).
 distinct experts a layer ever chose, and how much consecutive tokens' choices
 overlap (`avg_adjacent_overlap`, `avg_adjacent_jaccard`). `DS4_EXPERT_HOTLIST`
 writes the companion hotlist. Upstream wrote this once at engine close, so it
-was cumulative over the process; the endpoint above makes it per-run.
+was cumulative over the process; the endpoint above makes it per-run. It
+records decode tokens only.
 
 ### Repetition guard
 
 `DS4_REPEAT_GUARD=<window>` stops a generation that has collapsed into a loop
 and reports `finish_reason: "repetition"` instead of running to the token cap.
-`DS4_REPEAT_GUARD_UNIQUE` sets the unique-shingle threshold and
+`DS4_REPEAT_GUARD_UNIQUE` sets the unique-shingle threshold, and
 `DS4_REPEAT_GUARD_FINISH` renames the wire value. **It labels; it does not
-mitigate** -- but a collapsed turn counted as ordinary output silently inflates
+mitigate.** But a collapsed turn counted as ordinary output silently inflates
 anything pooled over sentences.
+
+### GGUF provenance
+
+`gguf-tools/gguf_provenance.py FILE` reads only the header and reports:
+- size, and an endpoint hash;
+- architecture and expert keys;
+- the whole-file quant mix, and the quantisation each tensor role uses.
+
+Filenames do not identify a release, and `ds4flash.gguf` is a symlink that
+`download_model.sh` repoints. Check what a run actually loaded.
 
 ### The two default changes
 
