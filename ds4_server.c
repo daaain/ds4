@@ -16287,18 +16287,31 @@ static bool handle_tokenize(server *s, int fd, const char *body) {
     }
 
     char *rendered = NULL;
-    if (req.got_messages) {
+    ds4_tokens tokens = {0};
+    if (req.got_messages && ds4_engine_is_qwen4_35b(e)) {
+        /* Qwen4-35B requests are rendered AND tokenised by
+         * render_qwen4_protocol, field by field (render_request_chat). The
+         * generic Qwen text renderer below differs from it: it merges a user
+         * system message into the effort block, writes past turns as
+         * "<think>\n\n</think>\n\n" and ends the prompt "<think>\n". Return
+         * the ids the request path would prefill, or every offset and every
+         * empty-reasoning close a client derives from this is wrong. */
         const char *schemas = (req.tool_schemas && req.tool_schemas[0])
                             ? req.tool_schemas : NULL;
-        rendered = render_chat_prompt_text_for_syntax(
-            server_model_syntax_for_engine(e), &req.msgs, schemas,
-            &req.tool_orders, req.think_mode);
+        rendered = render_qwen4_protocol(e, &tokens, &req.msgs, 0, schemas,
+                                         req.think_mode, false);
     } else {
-        rendered = xstrdup(req.text ? req.text : "");
+        if (req.got_messages) {
+            const char *schemas = (req.tool_schemas && req.tool_schemas[0])
+                                ? req.tool_schemas : NULL;
+            rendered = render_chat_prompt_text_for_syntax(
+                server_model_syntax_for_engine(e), &req.msgs, schemas,
+                &req.tool_orders, req.think_mode);
+        } else {
+            rendered = xstrdup(req.text ? req.text : "");
+        }
+        ds4_tokenize_rendered_chat(e, rendered, &tokens);
     }
-
-    ds4_tokens tokens = {0};
-    ds4_tokenize_rendered_chat(e, rendered, &tokens);
 
     size_t *lens = xmalloc(sizeof(*lens) * (size_t)(tokens.len ? tokens.len : 1));
     size_t *offsets = xmalloc(sizeof(*offsets) * (size_t)(tokens.len ? tokens.len : 1));
